@@ -16,8 +16,11 @@
 #define GCM_ENCRYPTION_HAS_MUTEX 1
 #endif
 
+// ESP-IDF 6 comes with Mbed TLS 4, where the mbedtls_gcm_* functions are private and PSA Crypto replaces them.
+// Both are AES-128-GCM, so messages are the same regardless of the ESP-IDF version.
 #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
-#include <mbedtls/esp_debug.h> // Weird, yes, don't know the correct include for 6.0.
+#include <psa/crypto.h>
+#define GCM_ENCRYPTION_USE_PSA 1
 #else
 #include <mbedtls/gcm.h>
 #endif
@@ -45,6 +48,9 @@ public:
    */
   GCMEncryption(const char *key, const char *secret, bool extended_size = false);
   virtual ~GCMEncryption();
+
+  GCMEncryption(const GCMEncryption &) = delete;
+  GCMEncryption &operator=(const GCMEncryption &) = delete;
 
 public:
   /**
@@ -85,7 +91,14 @@ private:
   uint8_t _secret[8]{};
   bool _extended_size;
   bool _initialized = false;
+#ifdef GCM_ENCRYPTION_USE_PSA
+  bool importKey();
+
+  uint8_t _key[16]{}; // Only until it has been imported.
+  psa_key_id_t _aes = PSA_KEY_ID_NULL;
+#else
   mbedtls_gcm_context _aes;
+#endif
 #ifdef GCM_ENCRYPTION_HAS_MUTEX
   std::mutex _mutex;
 #endif

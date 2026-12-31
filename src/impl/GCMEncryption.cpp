@@ -66,15 +66,86 @@ struct ZeroOnExit {
     }
   }
 };
+
+#ifdef GCM_ENCRYPTION_USE_PSA
+psa_algorithm_t getAlgorithm(size_t tag_size) { return PSA_ALG_AEAD_WITH_SHORTENED_TAG(PSA_ALG_GCM, tag_size); }
+
+/**
+ * Encrypts to the end of the wire buffer, using the IV that is in it already, and adds the tag.
+ * @return 0 on success.
+ */
+int encryptAndTag(psa_key_id_t key, const HeaderLayout &layout, const uint8_t *input, size_t length,
+                  std::vector<uint8_t> &wire_buffer) {
+  // PSA puts the tag after the encrypted data, while we have it in the header.
+  const size_t wire_length = wire_buffer.size();
+  wire_buffer.resize(wire_length + layout.tag_size);
+  const uint8_t *iv = wire_buffer.data();
+  uint8_t *encrypted = wire_buffer.data() + layout.header_size + layout.length_field_size;
+
+  size_t output_length = 0;
+  psa_status_t status = psa_aead_encrypt(key, getAlgorithm(layout.tag_size), iv, layout.iv_size, nullptr, 0, input,
+                                         length, encrypted, length + layout.tag_size, &output_length);
+  std::memcpy(wire_buffer.data() + layout.iv_size, encrypted + length, layout.tag_size);
+  wire_buffer.resize(wire_length);
+  return status;
+}
+
+/**
+ * @return 0 on success, and only if the tag is valid.
+ */
+int decryptAndVerify(psa_key_id_t key, const HeaderLayout &layout, const uint8_t *iv, const uint8_t *tag,
+                     const uint8_t *encrypted, size_t length, uint8_t *output) {
+  // PSA expects the tag after the encrypted data, while we have it in the header.
+  std::unique_ptr<uint8_t[]> input(new (std::nothrow) uint8_t[length + layout.tag_size]);
+  if (input == nullptr) {
+    return PSA_ERROR_INSUFFICIENT_MEMORY;
+  }
+  std::memcpy(input.get(), encrypted, length);
+  std::memcpy(input.get() + length, tag, layout.tag_size);
+
+  size_t output_length = 0;
+  return psa_aead_decrypt(key, getAlgorithm(layout.tag_size), iv, layout.iv_size, nullptr, 0, input.get(),
+                          length + layout.tag_size, output, length, &output_length);
+}
+#else
+/**
+ * Encrypts to the end of the wire buffer, using the IV that is in it already, and adds the tag.
+ * @return 0 on success.
+ */
+int encryptAndTag(mbedtls_gcm_context &aes, const HeaderLayout &layout, const uint8_t *input, size_t length,
+                  std::vector<uint8_t> &wire_buffer) {
+  const uint8_t *iv = wire_buffer.data();
+  uint8_t *tag = wire_buffer.data() + layout.iv_size;
+  uint8_t *encrypted = wire_buffer.data() + layout.header_size + layout.length_field_size;
+  return mbedtls_gcm_crypt_and_tag(&aes, MBEDTLS_GCM_ENCRYPT, length, iv, layout.iv_size, nullptr, 0, input, encrypted,
+                                   layout.tag_size, tag);
+}
+
+/**
+ * @return 0 on success, and only if the tag is valid.
+ */
+int decryptAndVerify(mbedtls_gcm_context &aes, const HeaderLayout &layout, const uint8_t *iv, const uint8_t *tag,
+                     const uint8_t *encrypted, size_t length, uint8_t *output) {
+  return mbedtls_gcm_auth_decrypt(&aes, length, iv, layout.iv_size, nullptr, 0, tag, layout.tag_size, encrypted,
+                                  output);
+}
+#endif
 } // namespace
 
 GCMEncryption::GCMEncryption(const char *key, const char *secret, bool extended_size) : _extended_size(extended_size) {
+#ifndef GCM_ENCRYPTION_USE_PSA
   mbedtls_gcm_init(&_aes);
+#endif
   if (key == nullptr || secret == nullptr) {
     ESP_LOGE(GCMEncryptionLog::TAG, "Key or secret is null");
     return;
   }
   std::memcpy(_secret, secret, SECRET_LENGTH);
+#ifdef GCM_ENCRYPTION_USE_PSA
+  // Imported on first use. For a global object it is too early now, as ESP-IDF starts PSA Crypto after the
+  // constructors.
+  std::memcpy(_key, key, sizeof(_key));
+#else
   int r =
       mbedtls_gcm_setkey(&_aes, MBEDTLS_CIPHER_ID_AES, reinterpret_cast<const unsigned char *>(key), KEY_SIZE_IN_BITS);
   if (r != 0) {
@@ -82,13 +153,44 @@ GCMEncryption::GCMEncryption(const char *key, const char *secret, bool extended_
     ESP_LOGE(GCMEncryptionLog::TAG, "Failed to set GCM key (error %d)", r);
     return;
   }
+#endif
   _initialized = true;
 }
 
 GCMEncryption::~GCMEncryption() {
+#ifdef GCM_ENCRYPTION_USE_PSA
+  psa_destroy_key(_aes);
+  secureZero(_key, sizeof(_key));
+#else
   mbedtls_gcm_free(&_aes);
+#endif
   secureZero(_secret, sizeof(_secret));
 }
+
+#ifdef GCM_ENCRYPTION_USE_PSA
+bool GCMEncryption::importKey() {
+  if (_aes != PSA_KEY_ID_NULL) {
+    return true;
+  }
+
+  psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+  psa_set_key_bits(&attributes, KEY_SIZE_IN_BITS);
+  psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_ENCRYPT | PSA_KEY_USAGE_DECRYPT);
+  psa_set_key_algorithm(&attributes, getAlgorithm(getHeaderLayout(_extended_size).tag_size));
+
+  psa_status_t status = psa_crypto_init(); // Does nothing if already done.
+  if (status == PSA_SUCCESS) {
+    status = psa_import_key(&attributes, _key, sizeof(_key), &_aes);
+  }
+  if (status != PSA_SUCCESS) {
+    ESP_LOGE(GCMEncryptionLog::TAG, "Failed to import GCM key (error %d)", static_cast<int>(status));
+    return false;
+  }
+  secureZero(_key, sizeof(_key));
+  return true;
+}
+#endif
 
 const std::vector<uint8_t> GCMEncryption::encrypt(const void *input_message, const size_t input_length) {
   if (!_initialized) {
@@ -134,20 +236,22 @@ const std::vector<uint8_t> GCMEncryption::encrypt(const void *input_message, con
 
   size_t wire_length = layout.header_size + layout.length_field_size + payload_length;
   std::vector<uint8_t> wire_buffer(wire_length);
-  uint8_t *iv = wire_buffer.data();
-  uint8_t *tag = wire_buffer.data() + layout.iv_size;
-  uint8_t *encrypted = wire_buffer.data() + layout.header_size + layout.length_field_size;
 
   // Generate a random IV.
-  esp_fill_random(iv, layout.iv_size);
+  esp_fill_random(wire_buffer.data(), layout.iv_size);
   std::memcpy(wire_buffer.data() + layout.header_size, &payload_length, layout.length_field_size);
 
 #ifdef GCM_ENCRYPTION_HAS_MUTEX
   std::lock_guard<std::mutex> lock(_mutex);
 #endif
 
-  int r = mbedtls_gcm_crypt_and_tag(&_aes, MBEDTLS_GCM_ENCRYPT, payload_length, iv, layout.iv_size, nullptr, 0,
-                                    input.get(), encrypted, layout.tag_size, tag);
+#ifdef GCM_ENCRYPTION_USE_PSA
+  if (!importKey()) {
+    return std::vector<uint8_t>();
+  }
+#endif
+
+  int r = encryptAndTag(_aes, layout, input.get(), payload_length, wire_buffer);
   if (r != 0) {
     ESP_LOGE(GCMEncryptionLog::TAG, "Failed to encrypt payload (error %d)", r);
     return std::vector<uint8_t>();
@@ -217,8 +321,12 @@ const std::vector<uint8_t> GCMEncryption::decrypt(const void *input_message, con
 #ifdef GCM_ENCRYPTION_HAS_MUTEX
     std::lock_guard<std::mutex> lock(_mutex);
 #endif
-    r = mbedtls_gcm_auth_decrypt(&_aes, payload_length, iv, layout.iv_size, nullptr, 0, tag, layout.tag_size, encrypted,
-                                 decrypted.get());
+#ifdef GCM_ENCRYPTION_USE_PSA
+    if (!importKey()) {
+      return std::vector<uint8_t>();
+    }
+#endif
+    r = decryptAndVerify(_aes, layout, iv, tag, encrypted, payload_length, decrypted.get());
   }
 
   if (r != 0) {

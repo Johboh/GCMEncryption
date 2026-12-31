@@ -204,60 +204,41 @@ void testAuthenticationAndBoundsChecks(const char *key, const char *secret, bool
   }
 }
 
-void testWireFormatCompatibilityWithMbedtls(const char *key, const char *secret) {
-  // Verify compact (0.x) wire format matches raw mbedTLS AES-128-GCM (8-byte IV, 8-byte tag, 1-byte length).
-  mbedtls_gcm_context raw_ctx;
-  mbedtls_gcm_init(&raw_ctx);
-  TEST_ASSERT(mbedtls_gcm_setkey(&raw_ctx, MBEDTLS_CIPHER_ID_AES, reinterpret_cast<const unsigned char *>(key), 128) ==
-              0);
-
+void testWireFormat(const char *key, const char *secret) {
+  // Made with OpenSSL, with "0123456789ABCDEF" as key and "01234567" as secret. All ESP-IDF versions must be able to
+  // decrypt these, as devices with different versions talk to each other. As we can also decrypt what we encrypt, this
+  // covers both directions.
   const std::string msg = "Wire compat check";
-  uint8_t iv[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-  uint8_t tag[8] = {0};
-  std::vector<uint8_t> pt(8 + msg.size());
-  std::memcpy(pt.data(), secret, 8);
-  std::memcpy(pt.data() + 8, msg.data(), msg.size());
-  std::vector<uint8_t> ct(pt.size());
 
-  TEST_ASSERT(mbedtls_gcm_crypt_and_tag(&raw_ctx, MBEDTLS_GCM_ENCRYPT, pt.size(), iv, sizeof(iv), nullptr, 0, pt.data(),
-                                        ct.data(), sizeof(tag), tag) == 0);
-
-  std::vector<uint8_t> legacy_wire;
-  legacy_wire.insert(legacy_wire.end(), iv, iv + sizeof(iv));
-  legacy_wire.insert(legacy_wire.end(), tag, tag + sizeof(tag));
-  legacy_wire.push_back(static_cast<uint8_t>(pt.size()));
-  legacy_wire.insert(legacy_wire.end(), ct.begin(), ct.end());
-
+  // 8 byte IV, 8 byte tag, 1 byte length, and the encrypted secret and message.
+  const std::vector<uint8_t> compact_wire = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x59, 0x25, 0x25,
+                                             0x4d, 0x7a, 0x45, 0x42, 0xef, 0x19, 0x08, 0xab, 0xa9, 0x5e, 0x54,
+                                             0x65, 0x78, 0x4a, 0x29, 0x18, 0x13, 0x81, 0x02, 0x77, 0x59, 0x08,
+                                             0x8a, 0xc0, 0x58, 0xfe, 0x49, 0x71, 0x90, 0x46, 0x69};
   GCMEncryption compact(key, secret, false);
-  const auto dec = compact.decrypt(legacy_wire);
-  TEST_ASSERT(dec.size() == msg.size());
-  TEST_ASSERT(std::memcmp(dec.data(), msg.data(), msg.size()) == 0);
+  const auto compact_dec = compact.decrypt(compact_wire);
+  TEST_ASSERT(std::string(compact_dec.begin(), compact_dec.end()) == msg);
+  TEST_ASSERT(compact.encrypt(msg.data(), msg.size()).size() == compact_wire.size());
 
-  // Also verify compact.encrypt() can be decrypted by raw mbedtls_gcm_auth_decrypt.
-  const auto enc = compact.encrypt(msg.data(), msg.size());
-  TEST_ASSERT(enc.size() == 16 + 1 + 8 + msg.size());
-  const uint8_t enc_len = enc[16];
-  TEST_ASSERT(enc_len == 8 + msg.size());
-  std::vector<uint8_t> raw_pt(enc_len);
-  TEST_ASSERT(mbedtls_gcm_auth_decrypt(&raw_ctx, enc_len, enc.data(), 8, nullptr, 0, enc.data() + 8, 8, enc.data() + 17,
-                                       raw_pt.data()) == 0);
-  TEST_ASSERT(std::memcmp(raw_pt.data(), secret, 8) == 0);
-  TEST_ASSERT(std::memcmp(raw_pt.data() + 8, msg.data(), msg.size()) == 0);
-
-  // Also verify extended.encrypt() uses 12-byte IV, 16-byte tag, and 2-byte length via raw mbedtls_gcm_auth_decrypt.
+  // 12 byte IV, 16 byte tag, 2 byte length, and the encrypted secret and message.
+  const std::vector<uint8_t> extended_wire = {
+      0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0xe4, 0x0b, 0xaa, 0xce, 0xbb, 0x14, 0x01,
+      0xeb, 0x31, 0x11, 0x2a, 0x68, 0x6b, 0x69, 0xc6, 0xc4, 0x19, 0x00, 0x80, 0xab, 0x3a, 0xbf, 0xa5, 0xa3, 0xad, 0xf1,
+      0x42, 0xde, 0x88, 0x16, 0x77, 0x88, 0xd8, 0x8c, 0x1b, 0x9e, 0x57, 0xf5, 0x53, 0x8b, 0xc5, 0xa2, 0x33};
   GCMEncryption extended(key, secret, true);
-  const auto ext_enc = extended.encrypt(msg.data(), msg.size());
-  TEST_ASSERT(ext_enc.size() == 28 + 2 + 8 + msg.size());
-  uint16_t ext_len = 0;
-  std::memcpy(&ext_len, ext_enc.data() + 28, sizeof(uint16_t));
-  TEST_ASSERT(ext_len == 8 + msg.size());
-  std::vector<uint8_t> ext_raw_pt(ext_len);
-  TEST_ASSERT(mbedtls_gcm_auth_decrypt(&raw_ctx, ext_len, ext_enc.data(), 12, nullptr, 0, ext_enc.data() + 12, 16,
-                                       ext_enc.data() + 30, ext_raw_pt.data()) == 0);
-  TEST_ASSERT(std::memcmp(ext_raw_pt.data(), secret, 8) == 0);
-  TEST_ASSERT(std::memcmp(ext_raw_pt.data() + 8, msg.data(), msg.size()) == 0);
+  const auto extended_dec = extended.decrypt(extended_wire);
+  TEST_ASSERT(std::string(extended_dec.begin(), extended_dec.end()) == msg);
+  TEST_ASSERT(extended.encrypt(msg.data(), msg.size()).size() == extended_wire.size());
+}
 
-  mbedtls_gcm_free(&raw_ctx);
+// Global, so created before app_main() and before ESP-IDF has started PSA Crypto.
+GCMEncryption _global_gcm("0123456789ABCDEF", "01234567");
+
+void testGlobalObject(const char *key, const char *secret) {
+  const std::string msg = "From a global object";
+  GCMEncryption gcm(key, secret);
+  const auto dec = gcm.decrypt(_global_gcm.encrypt(msg.data(), msg.size()));
+  TEST_ASSERT(std::string(dec.begin(), dec.end()) == msg);
 }
 
 void testLifecycleAndEdgeCases(const char *key, const char *secret) {
@@ -331,7 +312,8 @@ void app_main(void) {
   testCrossModeMismatch(key, secret);
   testAuthenticationAndBoundsChecks(key, secret, false);
   testAuthenticationAndBoundsChecks(key, secret, true);
-  testWireFormatCompatibilityWithMbedtls(key, secret);
+  testWireFormat(key, secret);
+  testGlobalObject(key, secret);
   testLifecycleAndEdgeCases(key, secret);
 
   std::printf("All GCMEncryption tests passed.\n");

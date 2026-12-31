@@ -11,5 +11,6 @@ if(IDF_VERSION_MAJOR GREATER_EQUAL 6)
     target_link_options(${COMPONENT_LIB} INTERFACE
         "-Wl,-u,esp_mbedtls_mem_calloc"
         "-Wl,-u,esp_mbedtls_mem_free"
+        "-Wl,-u,mbedtls_ms_time"
     )
 endif()
